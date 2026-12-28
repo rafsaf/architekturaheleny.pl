@@ -1,3 +1,4 @@
+import http.client
 import json
 import os
 import pathlib
@@ -92,16 +93,50 @@ def fetch_json(url: str) -> dict:
     return json.loads(payload)
 
 
+def is_valid_avif(content: bytes) -> bool:
+    # top-level ISOBMFF boxes must tile the file exactly, so truncation is detected
+    if content[4:8] != b"ftyp":
+        return False
+    pos = 0
+    while pos < len(content):
+        if pos + 8 > len(content):
+            return False
+        size = int.from_bytes(content[pos : pos + 4], "big")
+        if size == 1:
+            if pos + 16 > len(content):
+                return False
+            size = int.from_bytes(content[pos + 8 : pos + 16], "big")
+        elif size == 0:
+            return True
+        if size < 8:
+            return False
+        pos += size
+    return pos == len(content)
+
+
+def is_valid_asset(destination: pathlib.Path, content: bytes) -> bool:
+    if not content:
+        return False
+    if destination.suffix == ".avif":
+        return is_valid_avif(content)
+    return True
+
+
 @retry(
     stop=stop_after_attempt(3),
     wait=wait_exponential(multiplier=1, min=2, max=10),
-    retry=retry_if_exception_type((urllib.error.URLError, urllib.error.HTTPError)),
+    retry=retry_if_exception_type(
+        (urllib.error.URLError, http.client.HTTPException, ConnectionError)
+    ),
     reraise=True,
 )
 def download_binary(url: str, destination: pathlib.Path) -> None:
     request = urllib.request.Request(url, headers=REQUEST_HEADERS)
     with urllib.request.urlopen(request) as response:
         content = response.read()
+    # Directus can send 200 with an empty body when a transform times out mid-stream
+    if not is_valid_asset(destination, content):
+        raise urllib.error.URLError(f"empty or truncated response for {url}")
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_bytes(content)
@@ -211,7 +246,7 @@ def get_variant_filename(
 
 
 def ensure_asset_downloaded(url: str, destination: pathlib.Path) -> bool:
-    if destination.exists():
+    if destination.exists() and is_valid_asset(destination, destination.read_bytes()):
         return False
 
     download_binary(url, destination)
